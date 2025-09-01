@@ -1,0 +1,6 @@
+*.html
+*.log
+*.tmp
+__pycache__/
+*.retry
+

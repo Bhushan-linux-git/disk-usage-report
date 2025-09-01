@@ -1,0 +1,153 @@
+- name: Collect disk space usage and email report
+  hosts: PROD:NONPROD
+  gather_facts: yes
+  vars:
+    report_file: "/tmp/disk_usage_report_{{ ansible_date_time.date }}_{{ ansible_date_time.hour }}-{{ ansible_date_time.minute }}.html"
+
+
+  tasks:
+    - name: Define paths dynamically based on hostname
+      set_fact:
+        paths_to_check: "{{
+          ['/elasticsearch']
+            if 'ELS' in inventory_hostname else
+          ['/warehouse']
+            if 'DWH' in inventory_hostname else
+          ['/test', '/prod']
+            if 'WLS' in inventory_hostname else
+          []
+        }}"
+
+
+    - name: Get disk usage for paths
+      shell: df -h {{ item }} | tail -1 | awk '{print $2","$4","$5}' | sed 's/%//'
+      register: disk_usage
+      loop: "{{ paths_to_check }}"
+      when: paths_to_check | length > 0
+      ignore_errors: yes
+
+    - name: Save results in host-level fact
+      set_fact:
+        host_disk_results: "{{ host_disk_results | default([]) + [
+                              { 'host': inventory_hostname,
+                                'path': item.item,
+                                'size': (item.stdout.split(',')[0] | default('-')),
+                                'avail': (item.stdout.split(',')[1] | default('-')),
+                                'usage': (item.stdout.split(',')[2] | default('0')) }
+                            ] }}"
+      loop: "{{ disk_usage.results | default([]) }}"
+      when: item.stdout is defined and item.stdout != ""
+
+- name: Generate aggregated report and send email
+  hosts: localhost
+  gather_facts: yes
+  vars:
+    report_file: "/tmp/disk_usage_report_{{ ansible_date_time.date }}_{{ ansible_date_time.hour }}-{{ ansible_date_time.minute }}.html"
+    sent_email: false
+  tasks:
+    - name: Aggregate PROD results
+      set_fact:
+        prod_results: >-
+          {{
+            groups['PROD']
+            | map('extract', hostvars, 'host_disk_results')
+            | select('defined')
+            | sum(start=[])
+          }}
+
+    - name: Aggregate NONPROD results
+      set_fact:
+        nonprod_results: >-
+          {{
+            groups['NONPROD']
+            | map('extract', hostvars, 'host_disk_results')
+            | select('defined')
+            | sum(start=[])
+          }}
+
+    - name: Generate HTML report
+      copy:
+        dest: "{{ report_file }}"
+        content: |
+          <html>
+          <head>
+            <style>
+
+              table { border-collapse: collapse; width: 95%; margin-bottom: 30px; }
+              th, td { border: 1px solid #ddd; padding: 8px; text-align: left; }
+              th { background-color: #f2f2f2; }
+            </style>
+          </head>
+          <body>
+          <h2>
+            <b>Disk Usage Report</b>
+            (<span style="color:red">&gt;80% = critical</span>,
+            <span style="color:orange">60–80% = warning</span>,
+            <span style="color:green">&lt;60% = normal</span>)
+            - {{ ansible_date_time.date }} {{ ansible_date_time.hour }}:{{ ansible_date_time.minute }}
+          </h2>
+
+          <h3>PROD Servers</h3>
+          <table>
+            <tr><th>Hostname</th><th>Path</th><th>Size</th><th>Available</th><th>Usage</th></tr>
+          {% for r in prod_results %}
+            <tr style="background-color:
+              {% if r.usage|int > 80 %}#ff9999
+              {% elif r.usage|int >= 60 %}#ffe699
+              {% else %}#ccffcc
+              {% endif %};">
+              <td>{{ r.host }}</td>
+              <td>{{ r.path }}</td>
+              <td>{{ r.size }}</td>
+              <td>{{ r.avail }}</td>
+              <td><b>{{ r.usage }}%</b></td>
+            </tr>
+          {% endfor %}
+          </table>
+
+          <h3>NONPROD Servers</h3>
+          <table>
+            <tr><th>Hostname</th><th>Path</th><th>Size</th><th>Available</th><th>Usage</th></tr>
+          {% for r in nonprod_results %}
+            <tr style="background-color:
+              {% if r.usage|int > 80 %}#ff9999
+              {% elif r.usage|int >= 60 %}#ffe699
+              {% else %}#ccffcc
+              {% endif %};">
+              <td>{{ r.host }}</td>
+              <td>{{ r.path }}</td>
+              <td>{{ r.size }}</td>
+              <td>{{ r.avail }}</td>
+              <td><b>{{ r.usage }}%</b></td>
+            </tr>
+          {% endfor %}
+          </table>
+
+          </body>
+          </html>
+
+    - name: Send disk usage email
+      mail:
+        host: hostname
+        port: 25
+        from: ansible-reports@mail.com
+        to:
+          - er.bhushansharma@gmail.com
+        subject: "Prod and Non Prod VM's Disk Usage Report - {{ ansible_date_time.date }}"
+        subtype: html
+        body: "{{ lookup('file', report_file) }}"
+        attach:
+          - "{{ report_file }}"
+      when: not sent_email
+      register: email_result
+
+    - set_fact:
+        sent_email: true
+
+    - name: Remove temporary disk usage report
+      file:
+        path: "{{ report_file }}"
+        state: absent
+
+    ##This playbbok will scan all servers dir and give % usage report only##
+

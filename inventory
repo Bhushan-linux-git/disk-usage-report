@@ -1,0 +1,8 @@
+[PROD]
+prod-server1
+prod-server2
+
+[NONPROD]
+nonprod-server1
+nonprod-server2
+
